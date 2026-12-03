@@ -1,0 +1,196 @@
+name: Ruby Gem Package
+
+on:
+  workflow_call:
+    inputs:
+      # How many commits to pull down when checking out source
+      fetch_depth:
+        type: number
+        default: 0
+
+      # A directory in the checked out repository containing the gemspecs
+      working_directory:
+        type: string
+        default: '.'
+
+      # Glob of the gemspecs to build, relative to working_directory. A
+      # repository of several gems lists every gemspec, e.g. gems/*/*.gemspec.
+      gemspecs:
+        type: string
+        default: '*.gemspec'
+
+      # Glob of the files that set the version of a gem, relative to
+      # working_directory. The workflow replaces the string of each
+      # `VERSION = "..."` line in the files with the tag version.
+      version_files:
+        type: string
+        default: '**/version.rb'
+
+      # Ruby version to build the gems with
+      ruby_version:
+        type: string
+        default: '3.3'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: self-hosted
+    container:
+      image: ${{ vars.SELF_HOSTED_RUNNER_IMAGE }}
+
+    steps:
+    - name: Checkout source
+      uses: actions/checkout@v4
+      with:
+        path: src
+        # Set the number of commits we pull down
+        fetch-depth: ${{ inputs.FETCH_DEPTH }}
+        # Installs LFS in the build environment
+        lfs: true
+
+    # Git complains about directory permissions
+    # during build_cmd execution when we're attempting to
+    # determine the current tag if we don't disable safedirs
+    - name: Disable safe directory
+      run: git config --global safe.directory '*'
+
+    - name: Get latest release
+      id: get_release
+      uses: pozetroninc/github-action-get-latest-release@master
+      with:
+        repository: ${{ github.repository }} # e.g., owner/repo
+        excludes: prerelease, draft # Optional: exclude prereleases and drafts
+        token: ${{ secrets.GITHUB_TOKEN }} # GitHub token for authentication
+
+    # Sets the current VERSION using the tag version
+    - name: Set VERSION to the current ref
+      id: version
+      run: |
+        case "$GITHUB_REF" in
+          refs/tags/v*)
+            VERSION=${GITHUB_REF#refs/tags/v}
+            ;;
+          refs/tags/*)
+            VERSION=${GITHUB_REF#refs/tags/}
+            ;;
+          *)
+            # Incrementally deepen the checkout until we reach the release tag
+            cd src
+            RELEASE="${{ steps.get_release.outputs.release }}"
+            while ! git rev-parse "$RELEASE" >/dev/null 2>&1; do
+              git fetch --deepen=100 || break
+            done
+            DEPTH=$(git rev-list "$RELEASE"..HEAD --count 2>/dev/null || echo 0)
+            VERSION=${RELEASE#[!0-9]*}.dev${DEPTH}
+            ;;
+        esac
+        echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      if: ${{ steps.get_release.outputs.release != '' }}
+
+    # If there have been no releases, use git commit depth i.e. 0.0.dev<depth>
+    - name: Set default version (no releases)
+      id: default-version
+      run: |
+        cd src/
+        git fetch --unshallow || true
+        echo "VERSION=0.0.dev$(git rev-list --count HEAD)" >> "$GITHUB_ENV"
+      if: ${{ steps.get_release.outputs.release == '' }}
+
+    - name: Set up Ruby
+      uses: ruby/setup-ruby@v1
+      with:
+        ruby-version: ${{ inputs.ruby_version }}
+
+    - name: Set the version in the version files
+      shell: bash
+      run: |
+        cd src/${{ inputs.working_directory }}
+        shopt -s globstar nullglob
+        for f in ${{ inputs.version_files }}; do
+          sed -i -E "s/VERSION = \"[^\"]*\"/VERSION = \"${VERSION}\"/" "$f"
+          grep -H "VERSION = " "$f"
+        done
+
+    #
+    #  Each gemspec builds in its own directory, so that the files and the
+    #  require_relative of the gemspec resolve as they do in a checkout.
+    #  gem build names each gem <name>-<version>.gem, the name that the index
+    #  of the repository links to.
+    #
+    - name: Build gems
+      shell: bash
+      run: |
+        topdir=`pwd`
+        mkdir -p "$topdir/built"
+        cd src/${{ inputs.working_directory }}
+        shopt -s globstar nullglob
+        for spec in ${{ inputs.gemspecs }}; do
+          (cd "$(dirname "$spec")" && gem build "$(basename "$spec")" && mv ./*.gem "$topdir/built/")
+        done
+        ls -l "$topdir/built"
+        test -n "$(ls "$topdir/built")"
+
+    - name: Install ssh
+      run: apt-get update && apt-get install -y --no-install-recommends ssh
+
+    #
+    #  Pinned to a specific commit (currently v2.8.1) because this step
+    #  consumes the RUBYGEMS_PUBLISH SSH key. THINK CAREFULLY before bumping:
+    #  any new version inherits the same secret exposure, so audit the
+    #  diff between commits before changing the SHA.
+    #
+    - name: Setup SSH key for publishing
+      uses: shimataro/ssh-key-action@87a8f067114a8ce263df83e9ed5c849953548bc3
+      with:
+        key: ${{ secrets.RUBYGEMS_PUBLISH }}
+        name: id_rsa-git
+        known_hosts: ${{ vars.NR_REPO_PUBLIC_KEY }}
+        config: |
+          Host ${{ vars.NR_GIT_HOST }}
+            User git
+            IdentityFile ~/.ssh/id_rsa-git
+
+    - name: Checkout publishing repo
+      run: |
+        git config --global user.email "git@github.com"
+        git config --global user.name "Github Actions"
+        rm -rf publish 2>&1 > /dev/null || true
+        git clone -b master "git@${{ vars.NR_GIT_HOST }}:${{ vars.NR_RUBYGEMS_PUBLISH_REPO }}" publish
+
+    #
+    #  A published version never changes: a gem that the repository already
+    #  holds with other content fails the job, so that a client never sees
+    #  two gems with one name and version.
+    #
+    - name: Copy gems to repo
+      shell: bash
+      run: |
+        mkdir -p publish/gems
+        for gem in built/*.gem; do
+          dest="publish/gems/$(basename "$gem")"
+          if [ -e "$dest" ]; then
+            if cmp -s "$gem" "$dest"; then
+              echo "$(basename "$gem") is already published"
+              continue
+            fi
+            echo "$(basename "$gem") is already published with other content" >&2
+            exit 1
+          fi
+          cp "$gem" "$dest"
+        done
+
+    - name: Commit new gem files
+      run: |
+        cd publish
+        git add gems/*.gem
+        git commit -q -m "Github Actions auto commit $(date)" || true
+
+    - name: Push to rubygems repo
+      run: |
+        cd publish
+        git push origin
+
+    - name: Tidy up
+      run: rm -rf publish built 2>&1 > /dev/null

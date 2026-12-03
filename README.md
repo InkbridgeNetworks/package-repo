@@ -7,11 +7,11 @@
 > outside the organisation.
 
 GitHub workflow actions used by other InkBridge Networks repositories
-to package Python or Lua modules and publish them to the InkBridge
+to package Python or Lua modules or Ruby gems and publish them to the InkBridge
 package repositories, and to mirror GitHub repositories back to the
 self-hosted git server.
 
-All consumer-side setup (publish target URLs, pip / luarocks client
+All consumer-side setup (publish target URLs, pip / luarocks / gem client
 config, current org admins to contact for secret access) lives on
 the infrastructure wiki:
 <https://infra.wiki.internal.networkradius.com/services/package-repos>.
@@ -22,6 +22,7 @@ the infrastructure wiki:
 | -------- | ---------------- |
 | Lua      | LUAROCKS_PUBLISH |
 | Python   | PYPI_PUBLISH     |
+| Ruby     | RUBYGEMS_PUBLISH |
 | Mirror   | MIRROR_PUBLISH   |
 
 All publishing scripts need access to the SSH private key for the
@@ -97,6 +98,43 @@ jobs:
 GitHub Actions searches for any `.rockspec` in `working_directory`
 and runs `luarocks pack`. The resulting `.rock` files are committed
 to the internal luarocks index.
+
+## Ruby
+
+Add `publish.yml` to `.github/workflows/`:
+
+```yaml
+name: Publish gems to internal rubygems
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  package:
+    uses: InkbridgeNetworks/package-repo/.github/workflows/ruby-gem-package.yml@master
+    with:
+      # Glob of the gemspecs to build, relative to working_directory.
+      # default: '*.gemspec'
+      gemspecs: gems/*/*.gemspec
+
+      # Glob of the files that set the version of a gem. The workflow
+      # replaces the string of each `VERSION = "..."` line with VERSION.
+      # default: '**/version.rb'
+      version_files: '**/version.rb'
+
+      # May be omitted if the gemspecs are relative to the repo root.
+      # default: '.'
+      working_directory: <dir the gemspec globs are relative to>
+    secrets: inherit
+```
+
+GitHub Actions builds each gemspec in its own directory with
+`gem build`, and commits the resulting `<name>-<version>.gem` files to
+`gems/` of the internal gem repository. The hosting servers rebuild
+the index of the repository after each push. A gem that the
+repository already holds with other content fails the job, because a
+published version never changes.
 
 ## Mirroring GitHub repos
 
